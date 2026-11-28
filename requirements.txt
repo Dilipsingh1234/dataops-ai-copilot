@@ -16,7 +16,7 @@ python-dotenv
 pandas
 
 # SQL Validation
-sqlglot
+sqlglot==30.35.0
 
 # Testing
 pytest
