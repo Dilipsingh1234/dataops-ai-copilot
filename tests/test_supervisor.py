@@ -158,6 +158,24 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(supervisor._execute(state, "data_quality")["final_response"]["status"], "routing_error")
             quality.assert_not_called()
 
+    def test_source_identity_allows_fingerprint_and_rejects_mismatches(self):
+        route = {"intent": "pipeline_and_quality", "plan": ["pipeline", "data_quality"]}
+        pipeline = {"status": "ok", "answer": {"observed_evidence": ["failure"], "evidence_references": [{"run_id": "run-1"}]}}
+        cases = [({"kind": "incoming_synthetic_batch", "identity": "batch-1", "fingerprint": "abc"}, True),
+                 ({"kind": "incoming_synthetic_batch", "identity": "wrong"}, False),
+                 ({"kind": "other", "identity": "batch-1"}, False),
+                 ({"kind": "incoming_synthetic_batch"}, False),
+                 ({"kind": "incoming_synthetic_batch", "identity": "batch-1", "batch_id": "other"}, False),
+                 ("invalid", False), (None, False)]
+        for source, matches in cases:
+            quality = {"status": "ok", "audit_status": "complete", "overall_assessment": "no_issues_found", "audit_scope": source}
+            with self.subTest(source=source), patch.object(supervisor, "investigate_failure", return_value=pipeline), patch.object(supervisor, "investigate_quality", return_value=quality):
+                result = supervisor.run_supervisor("Question?", route, batch_id="batch-1")
+                self.assertEqual(result["status"], "ok" if matches else "partial")
+                self.assertEqual(result["sections"][1]["actual_source"], source)
+                self.assertEqual(result["sections"][1]["result"], quality)
+                self.assertIn("has not been verified", result["limitations"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

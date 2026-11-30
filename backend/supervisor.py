@@ -94,7 +94,10 @@ def _assemble(state):
             pipeline = results["pipeline"]
             quality = results["data_quality"]
             source = quality.get("audit_scope") if isinstance(quality, dict) else None
-            source_matches = source == {"kind": "incoming_synthetic_batch", "identity": state["batch_id"]["value"]}
+            source_matches = (isinstance(source, dict)
+                              and source.get("kind") == "incoming_synthetic_batch"
+                              and source.get("identity") == state["batch_id"]["value"]
+                              and ("batch_id" not in source or source["batch_id"] == state["batch_id"]["value"]))
             statuses = [specialist_status(pipeline), specialist_status(quality)]
             answer = pipeline.get("answer") if isinstance(pipeline, dict) else None
             has_pipeline_evidence = isinstance(answer, dict) and bool(answer.get("observed_evidence")) and bool(answer.get("evidence_references"))
