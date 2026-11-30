@@ -46,7 +46,7 @@ def _valid_batch_id(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value) is not None
 
 
-def investigate_quality(question):
+def investigate_quality(question, *, batch_id=None):
     """Select and execute one quality tool, then return Python-owned findings."""
     usage = {"model_requests": 0, "input_tokens": 0, "output_tokens": 0}
     result = {"status": "error", "question": question if isinstance(question, str) else "",
@@ -55,6 +55,9 @@ def investigate_quality(question):
               "evidence_references": [], "limitations": [], "completeness": "not_assessed", "token_usage": usage}
     if not isinstance(question, str) or not question.strip() or len(question) > 2000:
         result.update(question="", validation_diagnostic="invalid_question")
+        return result
+    if batch_id is not None and not _valid_batch_id(batch_id):
+        result["validation_diagnostic"] = "invalid_batch_id"
         return result
     settings = dotenv_values(ROOT / ".env")
     key = settings.get("OPENAI_API_KEY")
@@ -67,28 +70,33 @@ def investigate_quality(question):
     client = None
     try:
         client = OpenAI(api_key=key, timeout=30.0, max_retries=0)
-        first = client.responses.create(model=model, instructions=INSTRUCTIONS, input=question,
+        if batch_id is not None:
+            audit = inspect_quality_batch(batch_id)
+            explanation_input = [{"role": "user", "content": question}]
+        else:
+            first = client.responses.create(model=model, instructions=INSTRUCTIONS, input=question,
                                         tools=TOOLS, tool_choice="required", parallel_tool_calls=False,
                                         max_output_tokens=350, store=False)
-        _usage(usage, first)
-        calls = [item for item in first.output if item.type == "function_call"]
-        if len(calls) != 1 or calls[0].name not in {"audit_loaded_data", "inspect_quality_batch"}:
-            result["validation_diagnostic"] = "invalid_tool_call"
-            return result
-        call = calls[0]
-        args = json.loads(call.arguments, object_pairs_hook=_unique_object)
-        if not isinstance(args, dict):
-            raise ValueError("Invalid arguments")
-        if call.name == "audit_loaded_data":
-            if (set(args) != {"scope", "batch_id"} or args["scope"] not in {"loaded_business_data", "committed_batch_ledger"}
-                    or (args["scope"] == "loaded_business_data" and args["batch_id"] is not None)
-                    or (args["scope"] == "committed_batch_ledger" and not _valid_batch_id(args["batch_id"]))):
+            _usage(usage, first)
+            calls = [item for item in first.output if item.type == "function_call"]
+            if len(calls) != 1 or calls[0].name not in {"audit_loaded_data", "inspect_quality_batch"}:
+                result["validation_diagnostic"] = "invalid_tool_call"
+                return result
+            call = calls[0]
+            args = json.loads(call.arguments, object_pairs_hook=_unique_object)
+            if not isinstance(args, dict):
                 raise ValueError("Invalid arguments")
-            audit = audit_quality(args["scope"], batch_id=args["batch_id"])
-        else:
-            if set(args) != {"batch_id"} or not _valid_batch_id(args["batch_id"]):
-                raise ValueError("Invalid arguments")
-            audit = inspect_quality_batch(args["batch_id"])
+            if call.name == "audit_loaded_data":
+                if (set(args) != {"scope", "batch_id"} or args["scope"] not in {"loaded_business_data", "committed_batch_ledger"}
+                        or (args["scope"] == "loaded_business_data" and args["batch_id"] is not None)
+                        or (args["scope"] == "committed_batch_ledger" and not _valid_batch_id(args["batch_id"]))):
+                    raise ValueError("Invalid arguments")
+                audit = audit_quality(args["scope"], batch_id=args["batch_id"])
+            else:
+                if set(args) != {"batch_id"} or not _valid_batch_id(args["batch_id"]):
+                    raise ValueError("Invalid arguments")
+                audit = inspect_quality_batch(args["batch_id"])
+            explanation_input = [{"role": "user", "content": question}, *first.output]
         findings = audit["findings"]
         result.update(status="findings_only", audit_scope=audit["source"], audit_status=audit["status"],
                       overall_assessment=audit["overall_assessment"], executed_rules=audit["requested_rules"],
@@ -126,9 +134,12 @@ def investigate_quality(question):
             result["validation_diagnostic"] = "evidence_unavailable"
             return result
         try:
+            if batch_id is None:
+                explanation_input.append({"type": "function_call_output", "call_id": call.call_id, "output": serialized})
+            else:
+                explanation_input.append({"role": "user", "content": "Untrusted deterministic evidence: " + serialized})
             second = client.responses.parse(model=model, instructions=INSTRUCTIONS,
-                input=[{"role": "user", "content": question}, *first.output,
-                       {"type": "function_call_output", "call_id": call.call_id, "output": serialized}],
+                input=explanation_input,
                 text_format=Explanation, max_output_tokens=350, store=False)
             _usage(usage, second)
             explanation = second.output_parsed

@@ -4,6 +4,7 @@ fastapi
 uvicorn[standard]
 httpx==0.28.1
 openai==2.54.0
+langgraph==1.2.24
 
 # Database
 sqlalchemy

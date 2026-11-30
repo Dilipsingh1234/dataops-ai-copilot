@@ -94,3 +94,52 @@ class QualityAgentTest(unittest.TestCase):
         for extra in ("count", "repair", "rule_id", "status"):
             with self.assertRaises(ValidationError):
                 Explanation.model_validate({"evidence_ids": ["e1"], extra: "invented"})
+
+    def test_explicit_batch_is_dispatched_by_python(self):
+        self.call.name = "inspect_quality_batch"
+        self.call.arguments = json.dumps({"batch_id": "batch-b"})
+        self.batch.return_value = self.report("partial", "issues_found", "fail", None,
+            [{"file": "raw_items.csv", "row": 1, "field": "sku", "reason": "missing required sku column"}])
+        self.client.responses.parse.return_value.output_parsed = Explanation(evidence_ids=["e1", "e1x1"])
+        result = investigate_quality("Inspect batch A", batch_id="batch-a")
+        self.batch.assert_called_once_with("batch-a")
+        self.audit.assert_not_called()
+        self.client.responses.create.assert_not_called()
+        self.assertEqual(result["token_usage"]["model_requests"], 1)
+        self.assertEqual(result["audit_status"], "partial")
+        self.assertIsNone(result["deterministic_findings"][0]["affected_count"])
+        self.assertIn("missing required sku column", result["grounded_explanation"])
+
+    def test_explicit_batch_cannot_switch_to_loaded_audit(self):
+        self.batch.return_value = self.report("complete", "no_issues_found", "pass", 0)
+        result = investigate_quality("Inspect the requested incoming batch", batch_id="batch-a")
+        self.batch.assert_called_once_with("batch-a")
+        self.audit.assert_not_called()
+        self.client.responses.create.assert_not_called()
+        self.assertEqual(result["status"], "ok")
+
+    def test_forced_batch_rejects_invalid_identifier_before_tool_or_model(self):
+        for batch_id in ("../secret", "/absolute", "", "bad batch", 7):
+            with self.subTest(batch_id=batch_id):
+                result = investigate_quality("Inspect batch", batch_id=batch_id)
+                self.assertEqual(result["validation_diagnostic"], "invalid_batch_id")
+        self.batch.assert_not_called()
+        self.audit.assert_not_called()
+        self.client.responses.create.assert_not_called()
+        self.client.responses.parse.assert_not_called()
+
+    def test_forced_batch_failure_and_explanation_fallback(self):
+        self.batch.return_value = self.report("error", "inconclusive", "error", None)
+        result = investigate_quality("Inspect batch", batch_id="batch-a")
+        self.assertEqual((result["status"], result["overall_assessment"]), ("unavailable", "inconclusive"))
+        self.client.responses.parse.assert_not_called()
+        self.batch.return_value = self.report("partial", "issues_found", "fail", None)
+        for output in (None, Explanation(evidence_ids=["e999"])):
+            self.client.responses.parse.return_value.output_parsed = output
+            result = investigate_quality("Inspect batch", batch_id="batch-a")
+            self.assertEqual(result["status"], "findings_only")
+            self.assertIsNone(result["deterministic_findings"][0]["affected_count"])
+        self.client.responses.parse.side_effect = TimeoutError("secret")
+        result = investigate_quality("Inspect batch", batch_id="batch-a")
+        self.assertEqual(result["status"], "findings_only")
+        self.assertNotIn("secret", str(result))
