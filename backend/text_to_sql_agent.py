@@ -3,12 +3,12 @@
 import json
 import os
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 from dotenv import dotenv_values
 from openai import OpenAI
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 import sqlglot
 from sqlglot import exp
 
@@ -25,11 +25,16 @@ INSTRUCTIONS = (
     "Group customers by customer_id and stores by store_id even when displaying their names; "
     "names are not unique. "
     "Some orders have no items. Product price is not a historical transaction price. "
+    "Order items have no transaction price or revenue allocation. Historical revenue by "
+    "product cannot be established from this schema; explain the limitation and ask the "
+    "user to clarify if a current catalog-price estimate is acceptable. "
     "Timestamps have no time zone. Ask for clarification if a question is ambiguous "
     "or unsupported. For each factual result use zero-based indexes: the first row is 0 "
     "and the first column is 0. Return the row and column index and the exact "
     "cell value as a string. Numeric claims must match cited cells exactly. "
-    "Use only returned results. "
+    "For a follow-up, keep the earlier metric and filters and change only what the user asks. "
+    "A count with no date filter means all matching rows. A per-store breakdown of those orders "
+    "is a supported query. Use only returned results. "
     "Do not claim truncated rows represent all matches."
 )
 TOOL = {
@@ -107,7 +112,7 @@ def _supported(explanation, result, question):
             if not number.is_finite():
                 continue
             if money and column.lower().endswith("_cents"):
-                supported = amount == number / 100
+                supported = amount == (number / 100).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
             elif money:
                 supported = False
             elif percent:
@@ -127,7 +132,7 @@ def _result_kind(sql):
     return "aggregate" if any(projection.find(exp.AggFunc) for projection in tree.expressions) else "rows"
 
 
-def ask_data(question):
+def ask_data(question, *, prior_context=None):
     """Generate one SQL tool call and explain only the returned query results."""
     usage = {"model_requests": 0, "input_tokens": 0, "output_tokens": 0}
     if not isinstance(question, str) or not question.strip() or len(question) > 2000:
@@ -145,9 +150,16 @@ def ask_data(question):
     client = None
     try:
         client = OpenAI(api_key=key, timeout=30.0, max_retries=0)
+        from backend.conversation_context import HISTORY_INSTRUCTIONS, contextual_input
+        model_input = contextual_input(question, prior_context, secrets)
         instructions = INSTRUCTIONS + "\nApproved schema: " + json.dumps(SCHEMA)
-        first = client.responses.create(model=model, instructions=instructions, input=question,
-            tools=[TOOL], tool_choice="auto", parallel_tool_calls=False, max_output_tokens=500, store=False)
+        if prior_context and prior_context.messages:
+            instructions += "\n" + HISTORY_INSTRUCTIONS
+        count_breakdown = (prior_context and prior_context.last_specialist == "text_to_sql"
+                           and re.search(r"\bhow many of (?:those|them)\b", question, re.I)
+                           and re.search(r"\b(?:at each|by|per|in each) (?:store|month|day|year|customer|product)\b", question, re.I))
+        first = client.responses.create(model=model, instructions=instructions, input=model_input,
+            tools=[TOOL], tool_choice="required" if count_breakdown else "auto", parallel_tool_calls=False, max_output_tokens=500, store=False)
         _usage(usage, first)
         calls = [item for item in first.output if item.type == "function_call"]
         if not calls:
@@ -172,11 +184,11 @@ def ask_data(question):
                     "token_usage": usage}
         try:
             second = client.responses.parse(model=model, instructions=instructions,
-                input=[{"role": "user", "content": question}, *first.output,
+                input=[{"role": "user", "content": model_input}, *first.output,
                        {"type": "function_call_output", "call_id": call.call_id, "output": serialized}],
                 text_format=Explanation, max_output_tokens=700, store=False)
-        except (ValidationError, ValueError):
-            return {"status": "error", "error": "unsupported_explanation",
+        except Exception:
+            return {"status": "partial", "error": "unsupported_explanation",
                     "validation_rule": "invalid_structured_response", "question": question,
                     "generated_sql": args["sql"], **result,
                     "limitations": ["The model explanation could not be verified."], "token_usage": usage}
@@ -185,7 +197,7 @@ def ask_data(question):
         validation_rule = (_supported(explanation, result, question) if isinstance(explanation, Explanation)
                            else "invalid_structured_response")
         if validation_rule:
-            return {"status": "error", "error": "unsupported_explanation", "validation_rule": validation_rule,
+            return {"status": "partial", "error": "unsupported_explanation", "validation_rule": validation_rule,
                     "question": question, "generated_sql": args["sql"], **result,
                     "limitations": ["The model explanation could not be verified."], "token_usage": usage}
         answer = explanation.model_dump()

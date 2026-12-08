@@ -20,7 +20,7 @@ The `orders_ingestion` DAG is manually triggered with a string `batch_id` in run
 2. `validate_batch` parses the verified CSVs and applies data-quality and PostgreSQL reference checks.
 3. `load_batch` calls the transactional loader with the fingerprint and Airflow run ID.
 
-Only identifiers, fingerprints and small summaries pass between these tasks. A failed upstream task prevents the dependent load task from executing.
+Only identifiers, fingerprints and small summaries pass between these tasks. A failed upstream task prevents the dependent load task from executing. The load task writes orders to `public.orders`, line items to `public.order_items`, and the batch ledger entry to `public.ingestion_batches` in one PostgreSQL transaction. If extraction or validation fails, this run never reaches those writes.
 
 ## Fingerprints and idempotency
 

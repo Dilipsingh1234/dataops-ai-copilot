@@ -1,6 +1,5 @@
 """Bounded graph execution for an already selected supervisor route."""
 
-import re
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
@@ -18,6 +17,7 @@ from backend.text_to_sql_agent import ask_data
 class GraphState(SupervisorState):
     route_decision: dict[str, Any]
     dispatch_target: str
+    prior_context: Any
 
 
 def _dispatch(state):
@@ -31,11 +31,6 @@ def _dispatch(state):
     if decision["status"] != "ready":
         update["final_response"] = {"status": decision["status"],
                                     "message": decision.get("message", "No specialist was selected.")}
-    elif (decision["plan"] == ["data_quality"] and state["batch_id"]
-          and not re.search(r"(?<![A-Za-z0-9_-])" + re.escape(state["batch_id"]["value"])
-                            + r"(?![A-Za-z0-9_-])", state["question"])):
-        update["final_response"] = {"status": "clarification_required",
-                                    "message": "Include the supplied batch ID in the quality question."}
     else:
         update["dispatch_target"] = decision["plan"][0]
     return update
@@ -49,20 +44,25 @@ def _execute(state, specialist):
     except (ValueError, KeyError, TypeError):
         return {"final_response": {"status": "routing_error", "message": "Invalid execution state."}}
     try:
+        prior = state.get("prior_context")
         if specialist == "pipeline":
             run_id = state["run_id"]["value"] if state["run_id"] else None
-            result = investigate_failure(state["question"], run_id=run_id)
+            result = investigate_failure(state["question"], run_id=run_id, prior_context=prior) if prior else investigate_failure(state["question"], run_id=run_id)
         elif specialist == "text_to_sql":
-            result = ask_data(state["question"])
+            result = ask_data(state["question"], prior_context=prior) if prior else ask_data(state["question"])
         elif specialist == "rag":
-            result = answer_documentation(state["question"])
+            result = answer_documentation(state["question"], prior_context=prior) if prior else answer_documentation(state["question"])
         else:
             question = state["question"]
             if state["intent"] == "pipeline_and_quality":
                 question = f"Inspect incoming synthetic batch {state['batch_id']['value']} for data quality problems."
-                result = investigate_quality(question, batch_id=state["batch_id"]["value"])
+                result = investigate_quality(question, batch_id=state["batch_id"]["value"], prior_context=prior) if prior else investigate_quality(question, batch_id=state["batch_id"]["value"])
             else:
-                result = investigate_quality(question)
+                if prior:
+                    batch = state['batch_id']['value'] if state['batch_id'] else None
+                    result = investigate_quality(question, batch_id=batch, prior_context=prior)
+                else:
+                    result = investigate_quality(question, batch_id=state["batch_id"]["value"]) if state["batch_id"] else investigate_quality(question)
     except Exception:
         result = {"status": "unavailable", "message": "Specialist execution failed."}
     return {"step_count": state["step_count"] + 1,
@@ -151,13 +151,14 @@ _GRAPH = _build_graph()
 GRAPH_RECURSION_LIMIT = 5
 
 
-def run_supervisor(question, route_decision, *, run_id=None, batch_id=None):
+def run_supervisor(question, route_decision, *, run_id=None, batch_id=None, prior_context=None):
     """Execute an approved route and return unchanged specialist results."""
     try:
         state = initial_state(question, run_id=run_id, batch_id=batch_id)
     except ValueError:
         return {"status": "routing_error", "message": "Invalid question or identifier."}
     state["route_decision"] = route_decision
+    state["prior_context"] = prior_context
     try:
         result = _GRAPH.invoke(state, config={"recursion_limit": GRAPH_RECURSION_LIMIT})
     except Exception:

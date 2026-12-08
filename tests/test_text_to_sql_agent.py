@@ -29,6 +29,13 @@ class TextToSQLAgentTest(unittest.TestCase):
         self.execute.return_value = {'executed_sql': 'validated SQL', 'columns': ['count'],
                                      'rows': [[930]], 'row_count': 1, 'truncated': False}
 
+    def test_resolved_grouping_followup_requests_execution(self):
+        from backend.conversation_context import ConversationContext, HistoricalMessage
+        context = ConversationContext((HistoricalMessage('assistant', 'There were 930 orders.', 2),),
+                                      False, (), 22, 8, last_specialist='text_to_sql')
+        ask_data('How many of those were placed at each store?', prior_context=context)
+        self.assertEqual(self.client.responses.create.call_args.kwargs['tool_choice'], 'required')
+
     def test_mocked_success_returns_executor_values(self):
         result = ask_data('How many customers?')
         self.assertEqual(result['status'], 'ok')
@@ -136,6 +143,15 @@ class TextToSQLAgentTest(unittest.TestCase):
         self.assertEqual(ask_data('Revenue')['status'], 'ok')
         self.answer.interpretation = 'The amount is $12,345.00.'
         self.assertEqual(ask_data('Revenue')['error'], 'unsupported_explanation')
+
+    def test_currency_claim_is_rounded_from_the_cited_cents(self):
+        value = '1045.9964697315096251'
+        self.execute.return_value.update(columns=['avg_order_value_cents'], rows=[[value]])
+        self.answer.facts = [Fact(row=0, column=0, value=value)]
+        self.answer.interpretation = 'The average is approximately $10.46.'
+        self.assertEqual(ask_data('Average order value')['status'], 'ok')
+        self.answer.interpretation = 'The average is approximately $10.47.'
+        self.assertEqual(ask_data('Average order value')['error'], 'unsupported_explanation')
 
     def test_date_and_uuid_must_match_cell(self):
         value = '2017-09-01T12:34:56'

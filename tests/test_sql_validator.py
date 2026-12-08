@@ -10,6 +10,23 @@ class SQLValidatorTest(unittest.TestCase):
         self.assertEqual(SCHEMA["orders"]["columns"]["subtotal_cents"][0], "INTEGER")
         self.assertEqual(SCHEMA["orders"]["foreign_keys"]["customer_id"], "customers.customer_id")
 
+    def test_top_products_catalog_price_estimate_is_read_only(self):
+        # Current catalog prices do not establish historical product revenue.
+        query = ("SELECT p.product_sku, p.product_name, SUM(p.price_cents) AS catalog_price_estimate_cents "
+                 "FROM order_items i JOIN products p ON i.product_sku = p.product_sku "
+                 "GROUP BY p.product_sku, p.product_name ORDER BY catalog_price_estimate_cents DESC LIMIT 5")
+        self.assertTrue(validate_sql(query).startswith("SELECT"))
+
+    def test_conditional_aggregate_ratios_are_read_only(self):
+        queries = [
+            "SELECT count(*) FILTER (WHERE product_type = 'beverage')::numeric / nullif(count(*), 0) FROM products",
+            "SELECT sum(CASE WHEN product_type = 'beverage' THEN 1 ELSE 0 END)::numeric / count(*) FROM products",
+        ]
+        for query in queries:
+            self.assertTrue(validate_sql(query).startswith('SELECT'))
+        with self.assertRaises(SQLValidationError):
+            validate_sql("SELECT count(*) FILTER (WHERE private_note IS NULL) FROM products")
+
     def test_allowed_queries(self):
         queries = [
             "SELECT customer_id, customer_name FROM customers",

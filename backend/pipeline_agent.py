@@ -3,13 +3,14 @@
 import json
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import dotenv_values
 from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from backend.pipeline_tools import get_pipeline_failure
+from backend.pipeline_tools import get_pipeline_failure, summarize_failures
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_LOG_CHARS = 3000
@@ -32,6 +33,22 @@ TOOL = {
                        "run_id": {"type": ["string", "null"]}},
         "required": ["dag_id", "run_id"],
     },
+}
+
+
+SUMMARY_TOOL = {
+    "type": "function", "name": "summarize_failures", "strict": True,
+    "description": "List and count failed orders_ingestion runs in a UTC date range. Use for frequency, comparisons or a changed period. A week begins on Monday.",
+    "parameters": {"type": "object", "additionalProperties": False,
+                   "properties": {"start_date": {"type": "string", "description": "Inclusive YYYY-MM-DD"},
+                                  "end_date": {"type": "string", "description": "Exclusive YYYY-MM-DD"}},
+                   "required": ["start_date", "end_date"]},
+}
+
+
+TABLE_TOOL = {
+    **TOOL, "name": "get_pipeline_tables",
+    "description": "Identify the destination tables for the selected orders_ingestion run and check its load task state.",
 }
 
 
@@ -105,7 +122,7 @@ def _validated_answer(answer, evidence):
     return None
 
 
-def investigate_failure(question, *, run_id=None):
+def investigate_failure(question, *, run_id=None, prior_context=None):
     """Use one model-requested evidence lookup and return a structured result."""
     if not isinstance(question, str) or not question.strip() or len(question) > 2000:
         return {"status": "error", "error": "Invalid investigation question"}
@@ -129,30 +146,76 @@ def investigate_failure(question, *, run_id=None):
             if _redact(run_id, secrets) != run_id:
                 return {"status": "error", "error": "Invalid run ID", "usage": usage}
             prompt += "\nThe requested exact run ID is " + run_id
-        first = client.responses.create(model=model, instructions=INSTRUCTIONS, input=prompt,
-            tools=[TOOL], tool_choice="required", parallel_tool_calls=False,
+        from backend.conversation_context import HISTORY_INSTRUCTIONS, contextual_input
+        model_input = contextual_input(prompt, prior_context, secrets)
+        instructions = INSTRUCTIONS + ("\n" + HISTORY_INSTRUCTIONS if prior_context and prior_context.messages else "")
+        instructions += (f" Today is {datetime.now(timezone.utc).date()} UTC. For a follow-up diagnosis, "
+                         "reuse the run the user referred to. If a period contains several failures and the user "
+                         "asks why the pipeline failed, investigate the most recent matching run. For a changed "
+                         "date range, first find matching failures in that range.")
+        first = client.responses.create(model=model, instructions=instructions, input=model_input,
+            tools=[TOOL, TABLE_TOOL] if run_id else [TOOL, TABLE_TOOL, SUMMARY_TOOL], tool_choice="required", parallel_tool_calls=False,
             max_output_tokens=300, store=False)
         _add_usage(usage, first)
         calls = [item for item in first.output if item.type == "function_call"]
-        if len(calls) != 1 or calls[0].name != "get_pipeline_failure":
+        if len(calls) != 1 or calls[0].name not in {"get_pipeline_failure", "get_pipeline_tables", "summarize_failures"}:
             return {"status": "error", "error": "Invalid model tool request", "usage": usage}
         call = calls[0]
         args = json.loads(call.arguments, object_pairs_hook=_unique_object)
+        if call.name == "summarize_failures":
+            if run_id or not isinstance(args, dict) or set(args) != {"start_date", "end_date"}:
+                return {"status": "error", "error": "Invalid failure period", "usage": usage}
+            summary = summarize_failures(**args)
+            window = summary.get("failure_window", {})
+            if window.get("count") and re.search(r"\b(?:most|often|frequent)\b", question, re.I):
+                count = window["count"]
+                summary["answer"] = (f"orders_ingestion accounted for all {count} recorded failures in the "
+                                     f"monitored pipeline for that period.")
+            return {**summary, "usage": usage}
         if (not isinstance(args, dict) or set(args) != {"dag_id", "run_id"}
                 or args["dag_id"] != "orders_ingestion"
                 or (args["run_id"] is not None and (not isinstance(args["run_id"], str)
                     or not args["run_id"].strip() or len(args["run_id"]) > 250))
-                or (run_id is not None and args["run_id"] != run_id)):
+                or (run_id is not None and args["run_id"] != run_id)
+                or (prior_context is not None and run_id is None and args["run_id"] is not None
+                    and args["run_id"] not in prior_context.run_ids and args["run_id"] not in question)):
             return {"status": "error", "error": "Invalid model tool arguments", "usage": usage}
+        if (prior_context and prior_context.empty_failure_period and not run_id
+                and not (args["run_id"] and args["run_id"] in question)
+                and not re.search(r"\b(latest|newest|overall)\b", question, re.I)):
+            refreshed = summarize_failures(*prior_context.empty_failure_period)
+            refs = refreshed.get("run_references") or []
+            if not refs:
+                if call.name == "get_pipeline_tables" and refreshed.get("status") == "ok":
+                    refreshed["answer"] += (" There was no failed load in that period. The pipeline’s "
+                                            "destinations are public.orders, public.order_items and public.ingestion_batches.")
+                return {**refreshed, "usage": usage}
+            args["run_id"] = refs[0]["run_id"]
         evidence = get_pipeline_failure(args["dag_id"], args["run_id"])
+        if evidence.get("status") == "not_found":
+            return {"status": "ok", "answer": "Airflow has no recorded failure for orders_ingestion.", "usage": usage}
         if evidence.get("status") != "ok":
             return {"status": "error", "error": "Airflow evidence unavailable or run not found", "usage": usage}
+        if call.name == "get_pipeline_tables":
+            load_state = next((task["task_state"] for task in evidence["task_states"]
+                               if task["task_id"] == "load_batch"), None)
+            answer = ("orders_ingestion targets public.orders and public.order_items and records its batch in "
+                      f"public.ingestion_batches. For run {evidence['run_id']}, ")
+            if load_state in {"upstream_failed", "skipped"}:
+                answer += "the load task did not execute, so this run wrote no rows to those tables."
+            elif load_state:
+                answer += f"Airflow reports the load task as {load_state}."
+            else:
+                answer += "Airflow has no recorded load task state."
+            return {"status": "ok", "answer": answer, "usage": usage,
+                    "run_references": [{"dag_id": evidence["dag_id"], "run_id": evidence["run_id"]}],
+                    "source": "scripts/load_batch.py"}
         evidence = _minimize_evidence(evidence, secrets)
         if not any(attempt.get("log_excerpt") for task in evidence["failed_tasks"]
                    for attempt in task["attempts"]):
             return {"status": "insufficient_evidence", "error": "No failed task log available", "usage": usage}
-        second = client.responses.parse(model=model, instructions=INSTRUCTIONS,
-            input=[{"role": "user", "content": prompt}, *first.output,
+        second = client.responses.parse(model=model, instructions=instructions,
+            input=[{"role": "user", "content": model_input}, *first.output,
                    {"type": "function_call_output", "call_id": call.call_id,
                     "output": json.dumps(evidence)}],
             text_format=InvestigationAnswer, max_output_tokens=700, store=False)

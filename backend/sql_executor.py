@@ -22,6 +22,18 @@ def _serialize(value):
     return value
 
 
+def reader_engine():
+    """Connect only as the business-data reader, including for catalog inspection."""
+    settings = dotenv_values(Path(__file__).resolve().parents[1] / ".env")
+    if not settings.get("TEXT_TO_SQL_READER_PASSWORD") or not settings.get("POSTGRES_DB"):
+        raise ValueError("Reader configuration unavailable")
+    url = URL.create("postgresql+psycopg", username="text_to_sql_reader",
+                     password=settings["TEXT_TO_SQL_READER_PASSWORD"],
+                     host=settings.get("POSTGRES_HOST") or "127.0.0.1",
+                     port=int(settings.get("POSTGRES_PORT") or "5432"), database=settings["POSTGRES_DB"])
+    return create_engine(url, connect_args={"connect_timeout": 5})
+
+
 def execute_sql(proposed_sql):
     """Validate and execute a bounded query, returning safe structured results."""
     try:
@@ -29,17 +41,9 @@ def execute_sql(proposed_sql):
     except SQLValidationError:
         return {"error": "invalid_sql"}
 
-    settings = dotenv_values(Path(__file__).resolve().parents[1] / ".env")
-    password = settings.get("TEXT_TO_SQL_READER_PASSWORD")
-    database = settings.get("POSTGRES_DB")
-    if not password or not database:
-        return {"error": "database_unavailable"}
     engine = None
     try:
-        url = URL.create("postgresql+psycopg", username="text_to_sql_reader", password=password,
-                         host=settings.get("POSTGRES_HOST") or "127.0.0.1",
-                         port=int(settings.get("POSTGRES_PORT") or "5432"), database=database)
-        engine = create_engine(url, connect_args={"connect_timeout": 5})
+        engine = reader_engine()
         executed_sql = f"SELECT * FROM ({validated}) AS validated_results LIMIT 101"
         with engine.connect() as connection:
             with connection.begin():

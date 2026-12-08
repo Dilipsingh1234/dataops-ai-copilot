@@ -6,7 +6,7 @@ from typing import Any, Literal, TypedDict
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 
-Intent = Literal["analytics", "pipeline", "documentation", "data_quality", "pipeline_and_quality", "clarification", "unsupported"]
+Intent = Literal["analytics", "pipeline", "documentation", "data_quality", "pipeline_and_quality", "general", "clarification", "unsupported"]
 Specialist = Literal["text_to_sql", "pipeline", "rag", "data_quality"]
 MAX_QUESTION_LENGTH = 2000
 MAX_RUN_ID_LENGTH = 250
@@ -18,6 +18,7 @@ ROUTE_PLANS = {
     "documentation": ("rag",),
     "data_quality": ("data_quality",),
     "pipeline_and_quality": ("pipeline", "data_quality"),
+    "general": (),
     "clarification": (),
     "unsupported": (),
 }
@@ -51,6 +52,7 @@ class RouterOutput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     intent: Intent
     plan: list[Specialist]
+    referenced_batch_id: str | None = None
 
 
 def initial_state(question, *, run_id=None, batch_id=None):
@@ -112,7 +114,9 @@ def specialist_status(result):
     status = result.get("status")
     if status in {"error", "unavailable", "invalid_question"}:
         return "unavailable"
-    if status in {"partial", "findings_only", "insufficient_evidence", "clarification_required"}:
+    if status == "clarification_required":
+        return "clarification_required"
+    if status in {"partial", "findings_only", "insufficient_evidence"}:
         return "partial"
     if status != "ok":
         return "error"

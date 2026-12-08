@@ -89,3 +89,7 @@ The small live sample cannot establish general routing accuracy. Future evaluati
 - [Supervisor tests](../tests/test_supervisor.py)
 - [Router tests](../tests/test_supervisor_router.py)
 - [State tests](../tests/test_supervisor_state.py)
+
+## General explanations and conversational responses
+
+The stateless `ask_copilot()` entry point also accepts a model-proposed `general` intent for conceptual questions. This path uses one bounded router request and, when selected, one additional bounded model request without tools. It labels the response as general background. Explicit project references are checked before the general model request, while routing and semantic adherence still depend on model classification and instructions. Project-specific questions should use the existing evidence-backed specialists. Historical dialogue remains untrusted input and is not current evidence. The original evaluation results above predate this extension.

@@ -6,7 +6,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import traverse_scope
 
-from backend.sql_schema import SCHEMA
+from backend.sql_schema import approved_columns
 
 MAX_SQL_LENGTH = 10000
 MAX_AST_NODES = 500
@@ -15,6 +15,7 @@ ALLOWED_NODES = {
     "From", "Join", "Where", "Group", "Having", "Order", "Ordered", "Limit", "Offset", "Distinct",
     "Alias", "Literal", "Null", "Boolean", "Paren", "And", "Or", "Not", "EQ", "NEQ", "GT", "GTE",
     "LT", "LTE", "Is", "In", "Between", "Like", "ILike", "Add", "Sub", "Mul", "Div", "Neg",
+    "Filter", "Case", "If", "Nullif",
     "Count", "Sum", "Avg", "Min", "Max", "Lower", "Upper", "Coalesce", "Round", "Cast", "DataType",
 }
 ALLOWED_TYPES = {"INT", "BIGINT", "DECIMAL", "DOUBLE", "FLOAT", "TEXT", "VARCHAR", "DATE", "TIMESTAMP"}
@@ -43,13 +44,13 @@ def validate_sql(sql):
                 raise SQLValidationError("SQL contains an unsupported type")
             if isinstance(node, exp.Table) and (node.catalog or (node.db and node.db != "public")):
                 raise SQLValidationError("SQL references an unauthorized schema")
+        columns = approved_columns()
         for scope in traverse_scope(tree):
             for source in scope.sources.values():
                 if isinstance(source, exp.Table):
-                    if not isinstance(source.this, exp.Identifier) or source.name not in SCHEMA:
+                    if not isinstance(source.this, exp.Identifier) or source.name not in columns:
                         raise SQLValidationError("SQL references an unauthorized table")
-        schema = {"public": {name: {column: info[0] for column, info in table["columns"].items()}
-                             for name, table in SCHEMA.items()}}
+        schema = {"public": columns}
         qualified = qualify(tree, dialect="postgres", db="public", schema=schema,
                             validate_qualify_columns=True, quote_identifiers=True)
         return qualified.sql(dialect="postgres")

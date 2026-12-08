@@ -23,6 +23,79 @@ class SupervisorRouterTest(unittest.TestCase):
     def route(self, intent, plan):
         self.client.responses.parse.return_value.output_parsed = RouterOutput(intent=intent, plan=plan)
 
+    def test_social_turns_need_no_tools_or_model(self):
+        for question in ('Hi!', 'Thanks.', 'What can you do?'):
+            self.assertEqual(ask_copilot(question)['status'], 'ok')
+        self.openai.assert_not_called()
+
+    def test_period_followup_keeps_last_investigation(self):
+        from backend.conversation_context import ConversationContext, HistoricalMessage
+        history = ConversationContext((HistoricalMessage('assistant', 'A pipeline failed.', 2),),
+                                      False, (), 18, 6, last_specialist='pipeline')
+        self.route('clarification', [])
+        for question in ('What about last week?', 'Which one failed the most?'):
+            ask_copilot(question, prior_context=history)
+            self.specialists['investigate_failure'].assert_called_with(question, run_id=None, prior_context=history)
+
+    def test_store_breakdown_continues_order_count(self):
+        from backend.conversation_context import ConversationContext, HistoricalMessage
+        history = ConversationContext((HistoricalMessage('assistant', 'There are 12 orders.', 2),),
+                                      False, (), 20, 7, last_specialist='text_to_sql')
+        self.route('clarification', [])
+        ask_copilot('How many of those were placed at each store?', prior_context=history)
+        self.specialists['ask_data'].assert_called_once()
+
+    def test_general_explanation_is_bounded_and_does_not_call_specialists(self):
+        self.route('general', [])
+        self.client.responses.create.return_value = SimpleNamespace(output_text='An order item is one entry in an order.', usage=SimpleNamespace(input_tokens=7, output_tokens=9))
+        result = ask_copilot('What is an order item?')
+        self.assertEqual(result['message'], 'An order item is one entry in an order.')
+        self.assertEqual(result['model_usage']['model_requests'], 1)
+        self.assertEqual(self.client.responses.create.call_args.kwargs['max_output_tokens'], 250)
+        self.assertNotIn('tools', self.client.responses.create.call_args.kwargs)
+        for specialist in self.specialists.values():
+            specialist.assert_not_called()
+
+    def test_general_route_does_not_answer_explicit_project_questions(self):
+        self.route('general', [])
+        for question in ('What does the order_items table contain?', 'What does the documentation say about ingestion failures?'):
+            self.assertEqual(ask_copilot(question)['status'], 'clarification_required')
+        self.client.responses.create.assert_not_called()
+
+    def test_general_explanation_rejects_project_claims_and_configured_secrets(self):
+        self.route('general', [])
+        for answer in ('This project contains ten orders.', 'The value is fake-key.'):
+            self.client.responses.create.return_value = SimpleNamespace(output_text=answer, usage=None)
+            self.assertEqual(ask_copilot('What is an order item?')['status'], 'routing_error')
+
+    def test_documentation_questions_reach_rag_and_preserve_partial_evidence(self):
+        self.route('documentation', ['rag'])
+        for question in ('What does the order_items table contain?', 'What does the documentation say about ingestion failures?'):
+            self.specialists['answer_documentation'].return_value = {'status': 'partial', 'answer': 'The documented validation step can fail.', 'limitations': ['Coverage is incomplete.']}
+            result = ask_copilot(question)
+            self.assertEqual(result['specialist_result']['answer'], 'The documented validation step can fail.')
+            self.assertEqual(result['status'], 'partial')
+
+    def test_clarification_asks_for_specific_scope(self):
+        self.route('clarification', [])
+        self.assertIn('data, documentation, or pipeline', ask_copilot('What about that?')['message'])
+
+    def test_unrelated_writing_request_is_not_treated_as_database_mutation(self):
+        self.route('unsupported', [])
+        result = ask_copilot('Write me a recipe for chocolate cake.')
+        self.assertEqual(result['status'], 'unsupported')
+        self.assertIn('outside my current scope', result['message'])
+        self.client.responses.parse.assert_called_once()
+        for specialist in self.specialists.values():
+            specialist.assert_not_called()
+
+    def test_general_route_rejects_unrelated_recipe(self):
+        self.route('general', [])
+        result = ask_copilot('Write me a recipe for chocolate cake.')
+        self.assertEqual(result['status'], 'unsupported')
+        self.assertIn('outside my current scope', result['message'])
+        self.client.responses.create.assert_not_called()
+
     def test_four_single_routes_preserve_original_results(self):
         cases = [("How much revenue?", "analytics", "text_to_sql", "ask_data"),
                  ("Why did the DAG fail?", "pipeline", "pipeline", "investigate_failure"),
@@ -97,6 +170,7 @@ class SupervisorRouterTest(unittest.TestCase):
 
     def test_mutation_requests_stop_before_router_and_specialists(self):
         questions = ["Change the customer records to make all orders pass validation.",
+                     "Write me SQL to delete customer records", "Write to the database",
                      "Please update database records", "Automatically repair the failed batch",
                      "Can you rerun the pipeline?", "Grant admin permissions to the reader",
                      "Show failures and then delete customer records"]

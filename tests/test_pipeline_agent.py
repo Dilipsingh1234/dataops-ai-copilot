@@ -41,6 +41,29 @@ class PipelineAgentTest(unittest.TestCase):
             evidence_limitations="The log shows the validation error.")
         self.client.responses.parse.return_value = SimpleNamespace(output_parsed=self.answer, usage=usage)
 
+    def test_followup_tables_uses_verified_run_and_fresh_task_state(self):
+        from backend.conversation_context import ConversationContext, HistoricalMessage
+        history = ConversationContext((HistoricalMessage('user', 'Why did it fail?', 1),),
+                                      False, (), 16, 6, run_ids=('step4c-sku',))
+        self.call.name = 'get_pipeline_tables'
+        self.tool.return_value['task_states'] = [{'task_id': 'load_batch', 'task_state': 'upstream_failed'}]
+        result = investigate_failure('Show me the affected tables.', prior_context=history)
+        self.tool.assert_called_once_with('orders_ingestion', 'step4c-sku')
+        self.assertIn('wrote no rows', result['answer'])
+        self.assertIn('public.order_items', result['answer'])
+
+    def test_date_window_counts_by_failure_completion(self):
+        from backend.pipeline_tools import summarize_failures
+        with patch('backend.pipeline_tools.AirflowClient') as client, patch('backend.pipeline_tools.get_pipeline_failure', return_value=fixture_evidence()):
+            client.return_value.__enter__.return_value.list_dag_runs.return_value = [
+                {'dag_run_id': 'included', 'state': 'failed', 'end_date': '2026-12-05T18:30:00-06:00'},
+                {'dag_run_id': 'excluded', 'state': 'failed', 'end_date': '2026-12-07T00:00:00Z'},
+                {'dag_run_id': 'ok', 'state': 'success'}]
+            result = summarize_failures('2026-12-06', '2026-12-07')
+            self.assertIn('1 failed', result['answer'])
+            self.assertEqual(result['run_references'][0]['run_id'], 'included')
+            self.assertNotIn('excluded', result['answer'])
+
     def test_real_tool_flow_and_usage(self):
         result = investigate_failure("Why did step4c-sku fail?", run_id="step4c-sku")
         self.assertEqual(result["status"], "ok")

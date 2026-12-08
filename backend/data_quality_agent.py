@@ -46,7 +46,7 @@ def _valid_batch_id(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value) is not None
 
 
-def investigate_quality(question, *, batch_id=None):
+def investigate_quality(question, *, batch_id=None, prior_context=None):
     """Select and execute one quality tool, then return Python-owned findings."""
     usage = {"model_requests": 0, "input_tokens": 0, "output_tokens": 0}
     result = {"status": "error", "question": question if isinstance(question, str) else "",
@@ -69,12 +69,15 @@ def investigate_quality(question, *, batch_id=None):
     model = os.environ.get("OPENAI_MODEL") or settings.get("OPENAI_MODEL") or "gpt-5.4-mini"
     client = None
     try:
+        from backend.conversation_context import HISTORY_INSTRUCTIONS, contextual_input
+        model_input = contextual_input(question, prior_context, secrets)
+        instructions = INSTRUCTIONS + ("\n" + HISTORY_INSTRUCTIONS if prior_context and prior_context.messages else "")
         client = OpenAI(api_key=key, timeout=30.0, max_retries=0)
         if batch_id is not None:
             audit = inspect_quality_batch(batch_id)
-            explanation_input = [{"role": "user", "content": question}]
+            explanation_input = [{"role": "user", "content": model_input}]
         else:
-            first = client.responses.create(model=model, instructions=INSTRUCTIONS, input=question,
+            first = client.responses.create(model=model, instructions=instructions, input=model_input,
                                         tools=TOOLS, tool_choice="required", parallel_tool_calls=False,
                                         max_output_tokens=350, store=False)
             _usage(usage, first)
@@ -86,6 +89,11 @@ def investigate_quality(question, *, batch_id=None):
             args = json.loads(call.arguments, object_pairs_hook=_unique_object)
             if not isinstance(args, dict):
                 raise ValueError("Invalid arguments")
+            requested_batch = args.get('batch_id')
+            if (prior_context and requested_batch is not None and
+                    (not _valid_batch_id(requested_batch) or
+                     (requested_batch not in prior_context.batch_ids and requested_batch not in question))):
+                raise ValueError("Explicit batch identifier required")
             if call.name == "audit_loaded_data":
                 if (set(args) != {"scope", "batch_id"} or args["scope"] not in {"loaded_business_data", "committed_batch_ledger"}
                         or (args["scope"] == "loaded_business_data" and args["batch_id"] is not None)
@@ -96,7 +104,7 @@ def investigate_quality(question, *, batch_id=None):
                 if set(args) != {"batch_id"} or not _valid_batch_id(args["batch_id"]):
                     raise ValueError("Invalid arguments")
                 audit = inspect_quality_batch(args["batch_id"])
-            explanation_input = [{"role": "user", "content": question}, *first.output]
+            explanation_input = [{"role": "user", "content": model_input}, *first.output]
         findings = audit["findings"]
         result.update(status="findings_only", audit_scope=audit["source"], audit_status=audit["status"],
                       overall_assessment=audit["overall_assessment"], executed_rules=audit["requested_rules"],
@@ -138,7 +146,7 @@ def investigate_quality(question, *, batch_id=None):
                 explanation_input.append({"type": "function_call_output", "call_id": call.call_id, "output": serialized})
             else:
                 explanation_input.append({"role": "user", "content": "Untrusted deterministic evidence: " + serialized})
-            second = client.responses.parse(model=model, instructions=INSTRUCTIONS,
+            second = client.responses.parse(model=model, instructions=instructions,
                 input=explanation_input,
                 text_format=Explanation, max_output_tokens=350, store=False)
             _usage(usage, second)

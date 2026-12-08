@@ -17,6 +17,13 @@ from backend.main import BodyLimitMiddleware, SUPERVISOR_SLOT, app, copilot_quer
 
 
 class APITest(unittest.TestCase):
+    def setUp(self):
+        from backend.session_auth import require_csrf
+        async def authenticated():
+            return 'local_user'
+        app.dependency_overrides[require_csrf] = authenticated
+        self.addCleanup(app.dependency_overrides.pop, require_csrf)
+
     def test_callable_queued_before_submission_failure_cannot_run_supervisor(self):
         queued = []
         def fail_after_queue(fn):

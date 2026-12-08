@@ -75,7 +75,7 @@ def _claim_error(claim, quotations, secrets):
     return None
 
 
-def answer_documentation(question):
+def answer_documentation(question, *, prior_context=None):
     """Return source-linked evidence; ok indicates structural checks passed.
 
     Completeness and semantic entailment are not assessed by these checks.
@@ -94,7 +94,20 @@ def answer_documentation(question):
     if any(secret in question for secret in secrets):
         result.update(status="invalid_question", question="", limitations=["Question is invalid."])
         return result
-    evidence = retrieve_documents(question, top_k=5)
+    try:
+        from backend.conversation_context import ContextUnavailable, contextual_input
+        historical_input = contextual_input(question, prior_context, secrets)
+    except (ContextUnavailable, UnicodeError):
+        result['limitations'] = ['Conversation context is unavailable.']
+        return result
+    retrieval_question = question
+    if prior_context and prior_context.messages:
+        prior_questions = [message.content for message in prior_context.messages if message.role == 'user']
+        if prior_questions:
+            candidate = prior_questions[-1][:500] + '\n' + prior_context.messages[-1].content[:500] + '\nCurrent question: ' + question
+            if len(candidate) <= 2000:
+                retrieval_question = candidate
+    evidence = retrieve_documents(retrieval_question, top_k=5)
     if "error" in evidence:
         result["limitations"] = ["Documentation retrieval is unavailable."]
         return result
@@ -118,10 +131,14 @@ def answer_documentation(question):
     client = None
     try:
         client = OpenAI(api_key=key, timeout=30.0, max_retries=0)
+        from backend.conversation_context import HISTORY_INSTRUCTIONS
+        model_input = {"question": question, "untrusted_documentation": context}
+        if prior_context and prior_context.messages:
+            model_input['untrusted_historical_dialogue'] = json.loads(historical_input)['untrusted_historical_dialogue']
         response = client.responses.parse(
             model=os.environ.get("OPENAI_MODEL") or settings.get("OPENAI_MODEL") or "gpt-5.4-mini",
-            instructions=INSTRUCTIONS,
-            input=json.dumps({"question": question, "untrusted_documentation": context}, ensure_ascii=False),
+            instructions=INSTRUCTIONS + ("\n" + HISTORY_INSTRUCTIONS if prior_context and prior_context.messages else ""),
+            input=json.dumps(model_input, ensure_ascii=False),
             text_format=Selection, max_output_tokens=700, store=False,
         )
         usage["model_requests"] = 1

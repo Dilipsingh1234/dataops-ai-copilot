@@ -1,11 +1,13 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import json
 import math
+import re
+import hashlib
 from threading import Event, Lock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -14,7 +16,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from backend.api_config import load_api_settings
 from backend.api_models import CopilotQueryRequest, CopilotQueryResponse
 from backend.database import check_database
-from backend.supervisor_router import ask_copilot
+from backend.tool_copilot import ask_copilot
+from backend.session_auth import COOKIE_NAME, SESSION_SECONDS, _session_cookie, login, require_csrf, require_origin, require_session, store
+from backend.conversations import router as conversations_router
+from backend.conversation_turns import execute as execute_turn, lookup as lookup_turn, fingerprint as turn_fingerprint
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 
 class BodyLimitMiddleware:
@@ -57,9 +63,39 @@ class BodyLimitMiddleware:
 
 settings = load_api_settings()
 app = FastAPI(openapi_url=None)
+app.include_router(conversations_router)
 app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)
 app.add_middleware(CORSMiddleware, allow_origins=list(settings.allowed_origins),
                    allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    credential: str
+
+
+@app.post("/api/session/login")
+def session_login(body: LoginRequest, request: Request):
+    require_origin(request)
+    session, csrf = login(body.credential)
+    response = JSONResponse({"owner": "local_user", "csrf_token": csrf}, headers={"Cache-Control": "no-store"})
+    response.set_cookie(COOKIE_NAME, session, max_age=SESSION_SECONDS, httponly=True,
+                        samesite="strict", secure=request.url.scheme == "https", path="/api")
+    return response
+
+
+@app.get("/api/session")
+def session_status(request: Request, owner: str = Depends(require_session)):
+    csrf = store.verify(_session_cookie(request), rotate=True)
+    return JSONResponse({"owner": owner, "csrf_token": csrf}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/session/logout")
+def session_logout(request: Request, owner: str = Depends(require_csrf)):
+    store.revoke(_session_cookie(request), request.headers.get("x-csrf-token"))
+    response = JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+    response.delete_cookie(COOKIE_NAME, path="/api", httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return response
 
 # Reject complete envelopes over 256 KiB instead of truncating specialist evidence.
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -83,13 +119,14 @@ def _strict_json(value):
     return False
 
 
-@app.post("/api/copilot/query")
+@app.post("/api/copilot/query", dependencies=[Depends(require_csrf)])
 async def copilot_query(body: CopilotQueryRequest):
     request_id = str(uuid4())
     try:
         submission_finished = Event()
     except Exception:
         return JSONResponse(status_code=500, content={"detail": "Internal server error", "request_id": request_id})
+
     if not SUPERVISOR_SLOT.acquire(blocking=False):
         return JSONResponse(status_code=429, content={"detail": "Service busy", "request_id": request_id})
     try:
@@ -140,6 +177,69 @@ async def copilot_query(body: CopilotQueryRequest):
         return JSONResponse(content=response.model_dump())
     except Exception:
         return JSONResponse(status_code=500, content={"detail": "Internal server error", "request_id": request_id})
+
+
+class ConversationTurnResponse(BaseModel):
+    turn_id: UUID
+    status: str
+    created: bool
+    assistant_status: str | None
+    assistant_content: str | None
+    domain_status: str | None = None
+    evidence: dict[str, JsonValue] | None
+
+
+@app.post('/api/conversations/{conversation_id}/turns', response_model=ConversationTurnResponse)
+def submit_conversation_turn(conversation_id: UUID, body: CopilotQueryRequest, request: Request,
+                             owner: str = Depends(require_csrf)):
+    """On timeout or uncertainty, replay the same idempotency key or reload history."""
+    keys = request.headers.getlist('idempotency-key')
+    if len(keys) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', keys[0]):
+        raise HTTPException(status_code=422, detail='Invalid idempotency key')
+    digest = hashlib.sha256(keys[0].encode('ascii')).hexdigest()
+    request_fingerprint = turn_fingerprint(body)
+    existing = lookup_turn(conversation_id, owner, digest, request_fingerprint)
+    if existing is not None:
+        return _turn_response(existing)
+    try:
+        submission_finished = Event()
+    except Exception:
+        raise HTTPException(status_code=503, detail='Turn unavailable; replay the same idempotency key') from None
+    if not SUPERVISOR_SLOT.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail='Service busy')
+    submitted = False
+    def investigate():
+        submission_finished.wait()
+        if not submitted:
+            return None
+        return execute_turn(conversation_id, owner, body, digest, request_fingerprint, ask_copilot)
+    try:
+        future = SUPERVISOR_EXECUTOR.submit(investigate)
+    except Exception:
+        submission_finished.set()
+        SUPERVISOR_SLOT.release()
+        raise HTTPException(status_code=503, detail='Turn unavailable; replay the same idempotency key') from None
+    except BaseException:
+        submission_finished.set()
+        SUPERVISOR_SLOT.release()
+        raise
+    submitted = True
+    submission_finished.set()
+    future.add_done_callback(lambda completed: SUPERVISOR_SLOT.release())
+    try:
+        return _turn_response(future.result(timeout=settings.response_wait_seconds))
+    except FutureTimeout:
+        raise HTTPException(status_code=504, detail='Request timed out; replay the same idempotency key') from None
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=503, detail='Turn unavailable; replay the same idempotency key') from None
+
+
+def _turn_response(result):
+    if len(JSONResponse(result).body) > MAX_RESPONSE_BYTES:
+        raise HTTPException(status_code=503, detail='Turn response unavailable; reload saved messages')
+    return result
 
 
 @app.exception_handler(RequestValidationError)

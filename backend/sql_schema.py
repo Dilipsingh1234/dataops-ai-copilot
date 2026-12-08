@@ -6,6 +6,11 @@ amounts for each item and can overstate revenue. Orders can have no items.
 Product prices are current product attributes, not historical item prices.
 """
 
+import json
+import os
+import re
+
+
 SCHEMA = {
     "customers": {
         "description": "Customers who place orders.",
@@ -45,3 +50,22 @@ SCHEMA = {
                     "product_sku": ("TEXT", "Referenced product")},
     },
 }
+
+
+def approved_columns():
+    """Resolve the operator's column approvals for discovery and SQL qualification."""
+    columns = {name: {col: info[0] for col, info in table['columns'].items()}
+               for name, table in SCHEMA.items()}
+    extra = json.loads(os.environ.get('COPILOT_EXTRA_RELATIONS', '{}'))
+    if not isinstance(extra, dict) or len(extra) > 32:
+        raise ValueError('Invalid business relation approvals')
+    protected = {'conversations', 'ingestion_batches'}
+    for table, names in extra.items():
+        if (not re.fullmatch('[a-z][a-z0-9_]{0,62}', table) or table in protected or table in SCHEMA
+                or table.startswith(('conversation_', 'documentation_', 'pg_', 'auth_', 'airflow_'))
+                or not isinstance(names, list) or not 1 <= len(names) <= 64):
+            raise ValueError('Invalid business relation approval')
+        if any(not isinstance(name, str) or not re.fullmatch('[a-z][a-z0-9_]{0,62}', name) for name in names):
+            raise ValueError('Invalid business column approval')
+        columns[table] = dict.fromkeys(names, 'UNKNOWN')
+    return columns
